@@ -24,7 +24,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"path"
 	"strings"
@@ -430,131 +429,46 @@ func (c *Client) sendRequest(request *request) (*http.Response, error) {
 		)
 		return nil, errors.New("no response from Keyfactor Command")
 	}
-	var stringMessage string
 	log.Printf("[DEBUG] Response code from '%s' request to '%s': %d", request.Method, request.Endpoint, resp.StatusCode)
 	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
 		log.Printf("[DEBUG] '%s' request to '%s' succeeded", request.Method, request.Endpoint)
 		return resp, nil
-	} else if resp.StatusCode == http.StatusNotFound {
-		stringMessage = fmt.Sprintf(
-			"Error %d - the requested resource was not found. Please check the request and try again.",
-			resp.StatusCode,
-		)
-		log.Printf(
-			"[ERROR] '%s' request to '%s' returned status '%d': %s", request.Method, keyfactorPath,
-			resp.StatusCode,
-			stringMessage,
-		)
-
-		var errorMessage map[string]interface{} // Decode JSON body to handle issue
-		err = json.NewDecoder(resp.Body).Decode(&errorMessage)
-
-		if err != nil {
-			_, derr := httputil.DumpResponse(resp, true)
-			if derr != nil {
-				log.Printf(
-					"[ERROR] Error dumping response body for '%s' request to '%s': %s",
-					request.Method,
-					request.Endpoint,
-					derr,
-				)
-				return nil, derr
-			}
-			uerr := errors.New(
-				fmt.Sprintf(
-					"%d - Unknown error connecting to Keyfactor %s, please check your connection.",
-					resp.StatusCode,
-					endpoint,
-				),
-			)
-			log.Printf("[ERROR] %s", uerr)
-			return nil, uerr
-		}
-
-		stringMessage = fmt.Sprintf("%v", errorMessage["Message"])
-		return nil, errors.New(stringMessage)
-	} else if resp.StatusCode == http.StatusUnauthorized {
-		dmp, derr := httputil.DumpResponse(resp, true)
-		if derr != nil {
-			return nil, derr
-		}
-		//convert response to string
-		if dmp != nil {
-			respStr := string(dmp)
-			errMsg := fmt.Sprintf("http %d: %s", resp.StatusCode, respStr)
-			return nil, errors.New(errMsg)
-		}
-		errMsg := fmt.Sprintf(
-			"%d - %s",
-			resp.StatusCode,
-			"Unauthorized: Access is denied due to invalid credentials",
-		)
-		log.Printf("[ERROR] %s", errMsg)
-		err = errors.New(errMsg)
-		return nil, err
-	} else {
-		log.Printf(
-			"[DEBUG] Attempting to decode error response body for '%s' request to '%s'",
-			request.Method,
-			request.Endpoint,
-		)
-		var errorMessage map[string]interface{} // Decode JSON body to handle issue
-		err = json.NewDecoder(resp.Body).Decode(&errorMessage)
-
-		if err != nil {
-			_, derr := httputil.DumpResponse(resp, true)
-			if derr != nil {
-				log.Printf(
-					"[ERROR] Error dumping response body for '%s' request to '%s': %s",
-					request.Method,
-					request.Endpoint,
-					derr,
-				)
-				return nil, derr
-			}
-			uerr := errors.New(
-				fmt.Sprintf(
-					"%d - Unknown error connecting to Keyfactor %s, please check your connection.",
-					resp.StatusCode,
-					endpoint,
-				),
-			)
-			log.Printf("[ERROR] %s", uerr)
-			return nil, uerr
-		}
-
-		log.Printf(
-			"[DEBUG] Error response body for '%s' request to '%s': %s",
-			request.Method,
-			request.Endpoint,
-			errorMessage,
-		)
-		_, hasFailedOps := errorMessage["FailedOperations"]
-		if hasFailedOps {
-			var fOps []string
-			log.Printf("[TRACE] Failed operations: %s", errorMessage["FailedOperations"])
-			for _, v := range errorMessage["FailedOperations"].([]interface{}) {
-				fOps = append(fOps, fmt.Sprintf("%s", v.(map[string]interface{})["Reason"]))
-			}
-			fOpsStr := strings.Join(fOps, ", ")
-			stringMessage += fmt.Sprintf("%s. %s", errorMessage["Message"], fOpsStr)
-			log.Printf("[TRACE] Failed ops string: %s", stringMessage)
-		}
-		_, hasMsg := errorMessage["Message"]
-		if hasMsg {
-			log.Printf("[TRACE] Error message: %s", errorMessage["Message"])
-			stringMessage += fmt.Sprintf("%s", errorMessage["Message"])
-		}
-		log.Printf(
-			"[ERROR] '%s' request to '%s' returned status '%d': %s",
-			request.Method,
-			keyfactorPath,
-			resp.StatusCode,
-			stringMessage,
-		)
-
-		return nil, errors.New(stringMessage)
 	}
+
+	// Every other status is an error. The body is read exactly once and then decoded from memory: an
+	// earlier version decoded straight from resp.Body and, when the body was not JSON (a proxy's HTML
+	// 502/503/504 page, say), fell back to httputil.DumpResponse on the half-consumed body, which failed
+	// with "http: ContentLength=N with Body length M" and replaced the status with that message.
+	log.Printf(
+		"[DEBUG] Reading error response body for '%s' request to '%s'",
+		request.Method,
+		request.Endpoint,
+	)
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPErrorReadBytes))
+	if readErr != nil {
+		// A body cut short by the connection closing still leaves the status, which is what matters.
+		log.Printf(
+			"[WARN] Error reading error response body for '%s' request to '%s' (status %d, %d bytes read): %s",
+			request.Method,
+			request.Endpoint,
+			resp.StatusCode,
+			len(body),
+			readErr,
+		)
+	}
+	if cerr := resp.Body.Close(); cerr != nil {
+		log.Printf("[DEBUG] Error closing error response body for '%s' request to '%s': %s", request.Method, request.Endpoint, cerr)
+	}
+
+	httpErr := newHTTPError(request.Method, request.Endpoint, resp, body)
+	log.Printf(
+		"[ERROR] '%s' request to '%s' returned status '%d': %s",
+		request.Method,
+		keyfactorPath,
+		resp.StatusCode,
+		httpErr.Error(),
+	)
+	return nil, httpErr
 }
 
 func getTimestamp() string {
