@@ -38,6 +38,9 @@ const (
 //     "<code> - Unknown error connecting to Keyfactor <endpoint>, please check your connection." followed by
 //     a short, markup-free excerpt of the body.
 //   - A 401 produces "http 401: <detail>".
+//
+// When the body is a JSON object, the error also unwraps to a *CommandError that carries Command's error
+// codes (see CommandError), so errors.As finds either type in the same error.
 type HTTPError struct {
 	// Method and Endpoint identify the request. Endpoint is relative to the API path, as passed to the client.
 	Method   string
@@ -54,6 +57,18 @@ type HTTPError struct {
 
 	// msg is the message for a JSON error body or a 401; empty for a non-JSON body.
 	msg string
+
+	// cmd is the decoded Command error document; nil unless the body is a JSON object.
+	cmd *CommandError
+}
+
+// Unwrap returns the *CommandError decoded from a JSON error body, or nil when the body is not a JSON
+// object. It makes errors.As(err, &commandErr) work on an error returned by the client.
+func (e *HTTPError) Unwrap() error {
+	if e.cmd == nil {
+		return nil // an untyped nil: a nil *CommandError in an error interface would not compare equal to nil
+	}
+	return e.cmd
 }
 
 // HTTPStatusCode returns StatusCode. It lets a caller test for a status through an interface,
@@ -147,6 +162,11 @@ func newHTTPError(method, endpoint string, resp *http.Response, body []byte) *HT
 		httpErr.msg = fmt.Sprintf("%v", doc["Message"])
 	default:
 		httpErr.msg = jsonErrorMessage(doc)
+	}
+	if jsonErr == nil && doc != nil {
+		// The message is taken from Error() so the two errors always read the same, including when the body
+		// had no message and Error() falls back to the status line.
+		httpErr.cmd = newCommandError(resp.StatusCode, httpErr.Error(), doc)
 	}
 	return httpErr
 }
