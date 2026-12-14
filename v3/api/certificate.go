@@ -571,7 +571,10 @@ func (c *Client) GetCertificateContext(gca *GetCertificateContextArgs) (*GetCert
 	err = json.NewDecoder(resp.Body).Decode(&jsonResp)
 	if err != nil {
 		var lCerts []GetCertificateResponse
-		lResp, _ := c.sendRequest(keyfactorAPIStruct)
+		lResp, lSendErr := c.sendRequest(keyfactorAPIStruct)
+		if lSendErr != nil {
+			return nil, lSendErr
+		}
 		lErr := json.NewDecoder(lResp.Body).Decode(&lCerts)
 		if lErr != nil {
 			return nil, lErr
