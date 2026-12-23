@@ -806,7 +806,10 @@ func (c *Client) RecoverCertificate(
 		log.Println("[DEBUG] RecoverCertificate: decoding `PFX` response field")
 		pfxDer := jsonResp.PFX
 		if pfxDer == "" {
-			log.Println("[ERROR] RecoverCertificate: Error decoding PFX", err.Error())
+			// err is nil here (the JSON decode above succeeded), so it must
+			// not be dereferenced: a 200 response with an empty PFX field
+			// used to panic on err.Error().
+			log.Println("[ERROR] RecoverCertificate: `PFX` field in response from Keyfactor Command is empty")
 			return nil, nil, nil, &pfxDer, fmt.Errorf("pfx field in response is empty")
 		}
 		log.Println("[INFO] Recovered certificate successfully")
