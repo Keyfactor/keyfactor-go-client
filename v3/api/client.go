@@ -160,7 +160,8 @@ func initLogger(ctx *context.Context) {
 	}
 }
 
-// Define an interface that both CommandConfigOauth and CommandAuthConfigBasic implement
+// AuthConfig is implemented by CommandConfigOauth, CommandAuthConfigBasic and
+// CommandAuthConfigKerberos.
 type AuthConfig interface {
 	Authenticate() error
 	GetHttpClient() (*http.Client, error)
@@ -230,9 +231,65 @@ func NewKeyfactorClient(cfg *auth_providers.Server, ctx *context.Context) (*Clie
 		client.AuthClient = &oauthCfg
 		client.httpClient = httpClient
 		return &client, nil
+	} else if clientAuthType == "kerberos" {
+		kerberosCfg := newKerberosAuthConfig(cfg, baseConfig)
+		// Authenticate() validates the config, builds the SPNEGO *http.Client
+		// (for password and keytab credentials this logs in to the KDC to get a
+		// TGT, so an unreachable KDC or bad credentials fail here), and then
+		// checks that client against Command's Status/Endpoints endpoint.
+		aErr := kerberosCfg.Authenticate()
+		if aErr != nil {
+			return nil, fmt.Errorf("kerberos authentication failed: %w", aErr)
+		}
+		// Reuse the transport that Authenticate() just built and verified.
+		// Calling GetHttpClient() again, as the basic and oauth branches do,
+		// would log in to the KDC a second time and leave the first gokrb5
+		// client's session-renewal goroutine running. The new *http.Client has
+		// the same shape GetHttpClient() returns (a transport and no Timeout),
+		// so per-request timeouts behave as they do for basic and oauth.
+		var httpClient *http.Client
+		if kerberosCfg.HttpClient != nil {
+			httpClient = &http.Client{Transport: kerberosCfg.HttpClient.Transport}
+		} else {
+			var cErr error
+			httpClient, cErr = kerberosCfg.GetHttpClient()
+			if cErr != nil {
+				return nil, fmt.Errorf("kerberos authentication failed: %w", cErr)
+			}
+		}
+		client.AuthClient = kerberosCfg
+		client.httpClient = httpClient
+		return &client, nil
 	} else {
 		return nil, fmt.Errorf("unsupported auth type or authentication cfg: '%s'", clientAuthType)
 	}
+}
+
+// newKerberosAuthConfig maps a Kerberos Server config onto the auth library's
+// CommandAuthConfigKerberos. It uses the library's builder methods, so the
+// realm is upper-cased the same way Server.GetKerberosClientConfig() does.
+// It does not call that method, because it runs Build() (a KDC login) and
+// discards the error.
+//
+// Server has no field for PA-FX-FAST, so DisablePAFXFast stays false here.
+// ValidateAuthConfig() still sets it from KEYFACTOR_AUTH_KRB_DISABLE_PAFXFAST.
+// Server.Domain is basic-auth only and is not used for Kerberos.
+func newKerberosAuthConfig(
+	cfg *auth_providers.Server,
+	baseConfig auth_providers.CommandAuthConfig,
+) *auth_providers.CommandAuthConfigKerberos {
+	kerberosCfg := &auth_providers.CommandAuthConfigKerberos{
+		CommandAuthConfig: baseConfig,
+	}
+	kerberosCfg.
+		WithUsername(cfg.Username).
+		WithPassword(cfg.Password).
+		WithRealm(cfg.KerberosRealm).
+		WithKeytabPath(cfg.KerberosKeytab).
+		WithConfigPath(cfg.KerberosConfig).
+		WithCCachePath(cfg.KerberosCCache).
+		WithSPN(cfg.KerberosSPN)
+	return kerberosCfg
 }
 
 func logRequest(req *http.Request) error {
