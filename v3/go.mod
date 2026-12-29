@@ -19,7 +19,7 @@ go 1.24.0
 toolchain go1.24.5
 
 require (
-	github.com/Keyfactor/keyfactor-auth-client-go v1.7.1-rc.1
+	github.com/Keyfactor/keyfactor-auth-client-go v1.7.1
 	github.com/hashicorp/terraform-plugin-log v0.10.0
 	github.com/jcmturner/gokrb5/v8 v8.4.4
 	github.com/spbsoluble/go-pkcs12 v0.4.0
