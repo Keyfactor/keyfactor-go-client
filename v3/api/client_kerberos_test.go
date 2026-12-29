@@ -20,6 +20,7 @@ import (
 	"encoding/binary"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -33,8 +34,12 @@ import (
 	"time"
 
 	"github.com/Keyfactor/keyfactor-auth-client-go/auth_providers"
+	"github.com/jcmturner/gokrb5/v8/crypto"
 	"github.com/jcmturner/gokrb5/v8/iana/etypeID"
+	"github.com/jcmturner/gokrb5/v8/iana/keyusage"
+	"github.com/jcmturner/gokrb5/v8/iana/msgtype"
 	"github.com/jcmturner/gokrb5/v8/iana/nametype"
+	"github.com/jcmturner/gokrb5/v8/iana/patype"
 	"github.com/jcmturner/gokrb5/v8/keytab"
 	"github.com/jcmturner/gokrb5/v8/messages"
 	"github.com/jcmturner/gokrb5/v8/spnego"
@@ -42,9 +47,10 @@ import (
 )
 
 // Every test in this file runs offline. Where a KDC address is needed it is a
-// closed or counting localhost port, and the Command server is an httptest
-// server. The Kerberos tickets in the ccache test are made by the test with
-// gokrb5 and a throwaway in-memory keytab, for a made-up realm.
+// closed, counting or serving localhost port, and the Command server is an
+// httptest server. Every Kerberos ticket (in the ccache test, and from the
+// serving fake KDC) is made by the test with gokrb5 and throwaway in-memory
+// keys, for a made-up realm.
 
 const testKrbRealm = "TEST.GOKRB5"
 
@@ -244,97 +250,405 @@ func newTestTicket(
 	return tkt, key
 }
 
+// servingKDC is a localhost KDC for testKrbRealm that issues real tickets. It
+// speaks the RFC 4120 TCP framing (a 4-byte big-endian length, then the
+// message) and records every AS-REQ and TGS-REQ it reads. It follows the
+// serving fake KDC in keyfactor-auth-client-go's auth_kerberos_fakekdc_test.go.
+//
+// It doesn't ask for pre-authentication, so a password or keytab login is
+// exactly one AS-REQ. The AS-REP is encrypted with the key derived from
+// clientPassword (default salt), so only a client with that password, or a
+// keytab entry made from it, can decrypt it.
+type servingKDC struct {
+	addr           string
+	clientPassword string
+	krbtgtKT       *keytab.Keytab
+	// serviceKT holds the keys of the service principals tickets are issued
+	// for. The fake Command server verifies SPNEGO tokens with it.
+	serviceKT *keytab.Keytab
+
+	mu        sync.Mutex
+	asReqs    []messages.ASReq
+	tgsReqs   int
+	replyErrs []error
+}
+
+// startServingKDC starts a servingKDC and stops it when the test ends. A
+// reply the KDC failed to build fails the test then.
+func startServingKDC(t *testing.T, clientPassword string, serviceKT *keytab.Keytab) *servingKDC {
+	t.Helper()
+	krbtgtKT := keytab.New()
+	if err := krbtgtKT.AddEntry(
+		"krbtgt/"+testKrbRealm, testKrbRealm, "test-only-krbtgt-key", time.Now(), 1, etypeID.AES256_CTS_HMAC_SHA1_96,
+	); err != nil {
+		t.Fatalf("failed to add krbtgt keytab entry: %v", err)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to listen for fake KDC: %v", err)
+	}
+	k := &servingKDC{
+		addr:           l.Addr().String(),
+		clientPassword: clientPassword,
+		krbtgtKT:       krbtgtKT,
+		serviceKT:      serviceKT,
+	}
+	var handlers sync.WaitGroup
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, aErr := l.Accept()
+			if aErr != nil {
+				return
+			}
+			handlers.Add(1)
+			go func() {
+				defer handlers.Done()
+				k.handle(conn)
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = l.Close()
+		<-done
+		handlers.Wait()
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		for _, rErr := range k.replyErrs {
+			t.Errorf("fake KDC failed to build a reply: %v", rErr)
+		}
+	})
+	return k
+}
+
+// handle reads one KDC request from conn, records it and writes the reply.
+func (k *servingKDC) handle(conn net.Conn) {
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	var size [4]byte
+	if _, err := io.ReadFull(conn, size[:]); err != nil {
+		return
+	}
+	n := binary.BigEndian.Uint32(size[:])
+	if n == 0 || n > 1<<20 {
+		return
+	}
+	msg := make([]byte, n)
+	if _, err := io.ReadFull(conn, msg); err != nil {
+		return
+	}
+
+	var (
+		rep    []byte
+		rErr   error
+		asReq  messages.ASReq
+		tgsReq messages.TGSReq
+	)
+	switch {
+	case asReq.Unmarshal(msg) == nil:
+		k.mu.Lock()
+		k.asReqs = append(k.asReqs, asReq)
+		k.mu.Unlock()
+		rep, rErr = k.asRep(asReq)
+	case tgsReq.Unmarshal(msg) == nil:
+		k.mu.Lock()
+		k.tgsReqs++
+		k.mu.Unlock()
+		rep, rErr = k.tgsRep(tgsReq)
+	default:
+		return
+	}
+	if rErr != nil {
+		k.mu.Lock()
+		k.replyErrs = append(k.replyErrs, rErr)
+		k.mu.Unlock()
+		return
+	}
+	out := make([]byte, 4, 4+len(rep))
+	binary.BigEndian.PutUint32(out, uint32(len(rep)))
+	_, _ = conn.Write(append(out, rep...))
+}
+
+// asRep issues a TGT for the AS-REQ's client.
+func (k *servingKDC) asRep(req messages.ASReq) ([]byte, error) {
+	now := time.Now().UTC().Truncate(time.Second)
+	end := now.Add(time.Hour)
+	tgt, sessionKey, err := messages.NewTicket(
+		req.ReqBody.CName, req.ReqBody.Realm,
+		req.ReqBody.SName, req.ReqBody.Realm,
+		types.NewKrbFlags(), k.krbtgtKT, etypeID.AES256_CTS_HMAC_SHA1_96, 1,
+		now, now, end, end,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("AS-REP: failed to issue TGT: %w", err)
+	}
+	clientKey, _, err := crypto.GetKeyFromPassword(
+		k.clientPassword, req.ReqBody.CName, req.ReqBody.Realm, etypeID.AES256_CTS_HMAC_SHA1_96, types.PADataSequence{},
+	)
+	if err != nil {
+		return nil, fmt.Errorf("AS-REP: failed to derive client key: %w", err)
+	}
+	encPart, err := kdcRepEncPart(sessionKey, clientKey, keyusage.AS_REP_ENCPART, 1, req.ReqBody, now, end)
+	if err != nil {
+		return nil, fmt.Errorf("AS-REP: %w", err)
+	}
+	rep := messages.ASRep{KDCRepFields: messages.KDCRepFields{
+		PVNO:    5,
+		MsgType: msgtype.KRB_AS_REP,
+		CRealm:  req.ReqBody.Realm,
+		CName:   req.ReqBody.CName,
+		Ticket:  tgt,
+		EncPart: encPart,
+	}}
+	return rep.Marshal()
+}
+
+// tgsRep issues a service ticket for the TGS-REQ's service principal. It
+// decrypts the TGT in the request's PA-TGS-REQ to get the session key the
+// reply is encrypted with.
+func (k *servingKDC) tgsRep(req messages.TGSReq) ([]byte, error) {
+	var apReq messages.APReq
+	found := false
+	for _, pa := range req.PAData {
+		if pa.PADataType == patype.PA_TGS_REQ {
+			if err := apReq.Unmarshal(pa.PADataValue); err != nil {
+				return nil, fmt.Errorf("TGS-REP: failed to unmarshal PA-TGS-REQ: %w", err)
+			}
+			found = true
+		}
+	}
+	if !found {
+		return nil, fmt.Errorf("TGS-REP: TGS-REQ has no PA-TGS-REQ")
+	}
+	if err := apReq.Ticket.DecryptEncPart(k.krbtgtKT, nil); err != nil {
+		return nil, fmt.Errorf("TGS-REP: failed to decrypt TGT: %w", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	end := now.Add(time.Hour)
+	svcTkt, svcKey, err := messages.NewTicket(
+		req.ReqBody.CName, req.ReqBody.Realm,
+		req.ReqBody.SName, req.ReqBody.Realm,
+		types.NewKrbFlags(), k.serviceKT, etypeID.AES256_CTS_HMAC_SHA1_96, 1,
+		now, now, end, end,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("TGS-REP: failed to issue service ticket for %s: %w", req.ReqBody.SName.PrincipalNameString(), err)
+	}
+	encPart, err := kdcRepEncPart(
+		svcKey, apReq.Ticket.DecryptedEncPart.Key, keyusage.TGS_REP_ENCPART_SESSION_KEY, 0, req.ReqBody, now, end,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("TGS-REP: %w", err)
+	}
+	rep := messages.TGSRep{KDCRepFields: messages.KDCRepFields{
+		PVNO:    5,
+		MsgType: msgtype.KRB_TGS_REP,
+		CRealm:  req.ReqBody.Realm,
+		CName:   req.ReqBody.CName,
+		Ticket:  svcTkt,
+		EncPart: encPart,
+	}}
+	return rep.Marshal()
+}
+
+// kdcRepEncPart builds and encrypts the enc-part of an AS-REP or TGS-REP that
+// hands the client ticketKey for the ticket requested in body. It sets no
+// flags, so gokrb5 doesn't look for an encrypted FAST reply in the AS-REP.
+func kdcRepEncPart(
+	ticketKey, replyKey types.EncryptionKey,
+	usage uint32, kvno int,
+	body messages.KDCReqBody,
+	start, end time.Time,
+) (types.EncryptedData, error) {
+	part := messages.EncKDCRepPart{
+		Key:       ticketKey,
+		LastReqs:  []messages.LastReq{{LRType: 0, LRValue: start}},
+		Nonce:     body.Nonce,
+		Flags:     types.NewKrbFlags(),
+		AuthTime:  start,
+		StartTime: start,
+		EndTime:   end,
+		RenewTill: end,
+		SRealm:    body.Realm,
+		SName:     body.SName,
+	}
+	b, err := part.Marshal()
+	if err != nil {
+		return types.EncryptedData{}, fmt.Errorf("failed to marshal enc-part: %w", err)
+	}
+	ed, err := crypto.GetEncryptedData(b, replyKey, usage, kvno)
+	if err != nil {
+		return types.EncryptedData{}, fmt.Errorf("failed to encrypt enc-part: %w", err)
+	}
+	return ed, nil
+}
+
+// asReqCount and tgsReqCount return how many AS-REQs and TGS-REQs the KDC
+// has read so far; recordedASReqs returns a copy of the AS-REQs.
+func (k *servingKDC) asReqCount() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return len(k.asReqs)
+}
+
+func (k *servingKDC) tgsReqCount() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.tgsReqs
+}
+
+func (k *servingKDC) recordedASReqs() []messages.ASReq {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return append([]messages.ASReq(nil), k.asReqs...)
+}
+
+// writeTestKeytab writes a keytab with one AES256 entry for user in
+// testKrbRealm, derived from password, and returns its path.
+func writeTestKeytab(t *testing.T, user, password string) string {
+	t.Helper()
+	kt := keytab.New()
+	if err := kt.AddEntry(user, testKrbRealm, password, time.Now(), 1, etypeID.AES256_CTS_HMAC_SHA1_96); err != nil {
+		t.Fatalf("failed to add keytab entry: %v", err)
+	}
+	b, err := kt.Marshal()
+	if err != nil {
+		t.Fatalf("failed to marshal keytab: %v", err)
+	}
+	p := filepath.Join(t.TempDir(), user+".keytab")
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatalf("failed to write keytab: %v", err)
+	}
+	return p
+}
+
+// spnegoCommandServer is a fake Command server behind gokrb5's server-side
+// SPNEGO handler. A request only gets through, and is counted, if its
+// "Authorization: Negotiate ..." token verifies with a key in serviceKT.
+func spnegoCommandServer(t *testing.T, serviceKT *keytab.Keytab) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var authed atomic.Int32
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authed.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`["endpoint1"]`))
+	})
+	srv := httptest.NewTLSServer(spnego.SPNEGOKRB5Authenticate(inner, serviceKT))
+	t.Cleanup(srv.Close)
+	return srv, &authed
+}
+
+// getStatusCode sends a GET through c and returns the response status code.
+func getStatusCode(c *http.Client, url string) (int, error) {
+	resp, err := c.Get(url)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
 // TestNewKerberosAuthConfig_MapsEveryServerField checks the Server ->
 // CommandAuthConfigKerberos mapping field by field, and that GetServerConfig()
-// gives the same Server back. No network and no environment are involved:
-// the builder methods don't read either.
+// gives the same Server back, with KerberosDisablePAFXFast both false and
+// true. No network and no environment are involved: the builder methods and
+// GetServerConfig() don't read either.
 func TestNewKerberosAuthConfig_MapsEveryServerField(t *testing.T) {
-	cfg := &auth_providers.Server{
-		Host:           "command.example.test",
-		Port:           8443,
-		APIPath:        "CustomAPI",
-		CACertPath:     "/etc/ssl/command-ca.pem",
-		SkipTLSVerify:  true,
-		ClientTimeout:  123,
-		Username:       "svc-terraform",
-		Password:       "test-only-password",
-		Domain:         "EXAMPLE",
-		KerberosRealm:  "example.test",
-		KerberosKeytab: "/etc/keytabs/svc-terraform.keytab",
-		KerberosConfig: "/etc/custom-krb5.conf",
-		KerberosCCache: "/tmp/krb5cc_svc",
-		KerberosSPN:    "HTTP/command.example.test",
-	}
-	if got := cfg.GetAuthType(); got != "kerberos" {
-		t.Fatalf("GetAuthType() = %q, want %q", got, "kerberos")
-	}
+	for _, disablePAFXFast := range []bool{false, true} {
+		t.Run(fmt.Sprintf("KerberosDisablePAFXFast=%t", disablePAFXFast), func(t *testing.T) {
+			cfg := &auth_providers.Server{
+				Host:                    "command.example.test",
+				Port:                    8443,
+				APIPath:                 "CustomAPI",
+				CACertPath:              "/etc/ssl/command-ca.pem",
+				SkipTLSVerify:           true,
+				ClientTimeout:           123,
+				Username:                "svc-terraform",
+				Password:                "test-only-password",
+				Domain:                  "EXAMPLE",
+				KerberosRealm:           "example.test",
+				KerberosKeytab:          "/etc/keytabs/svc-terraform.keytab",
+				KerberosConfig:          "/etc/custom-krb5.conf",
+				KerberosCCache:          "/tmp/krb5cc_svc",
+				KerberosSPN:             "HTTP/command.example.test",
+				KerberosDisablePAFXFast: disablePAFXFast,
+			}
+			if got := cfg.GetAuthType(); got != "kerberos" {
+				t.Fatalf("GetAuthType() = %q, want %q", got, "kerberos")
+			}
 
-	base := auth_providers.CommandAuthConfig{
-		CommandHostName:   cfg.Host,
-		CommandPort:       cfg.Port,
-		CommandAPIPath:    cfg.APIPath,
-		CommandCACert:     cfg.CACertPath,
-		SkipVerify:        cfg.SkipTLSVerify,
-		HttpClientTimeout: cfg.ClientTimeout,
-	}
-	k := newKerberosAuthConfig(cfg, base)
+			base := auth_providers.CommandAuthConfig{
+				CommandHostName:   cfg.Host,
+				CommandPort:       cfg.Port,
+				CommandAPIPath:    cfg.APIPath,
+				CommandCACert:     cfg.CACertPath,
+				SkipVerify:        cfg.SkipTLSVerify,
+				HttpClientTimeout: cfg.ClientTimeout,
+			}
+			k := newKerberosAuthConfig(cfg, base)
 
-	checks := []struct {
-		field string
-		got   interface{}
-		want  interface{}
-	}{
-		{"CommandHostName", k.CommandHostName, cfg.Host},
-		{"CommandPort", k.CommandPort, cfg.Port},
-		{"CommandAPIPath", k.CommandAPIPath, cfg.APIPath},
-		{"CommandCACert", k.CommandCACert, cfg.CACertPath},
-		{"SkipVerify", k.SkipVerify, cfg.SkipTLSVerify},
-		{"HttpClientTimeout", k.HttpClientTimeout, cfg.ClientTimeout},
-		{"Username", k.Username, cfg.Username},
-		{"Password", k.Password, cfg.Password},
-		// WithRealm upper-cases, the same as Server.GetKerberosClientConfig().
-		{"Realm", k.Realm, "EXAMPLE.TEST"},
-		{"KeytabPath", k.KeytabPath, cfg.KerberosKeytab},
-		{"ConfigPath", k.ConfigPath, cfg.KerberosConfig},
-		{"CCachePath", k.CCachePath, cfg.KerberosCCache},
-		{"SPN", k.SPN, cfg.KerberosSPN},
-		// Server has no PA-FX-FAST field; only the env var can turn it on.
-		{"DisablePAFXFast", k.DisablePAFXFast, false},
-	}
-	for _, c := range checks {
-		if c.got != c.want {
-			t.Errorf("%s = %#v, want %#v", c.field, c.got, c.want)
-		}
-	}
+			checks := []struct {
+				field string
+				got   interface{}
+				want  interface{}
+			}{
+				{"CommandHostName", k.CommandHostName, cfg.Host},
+				{"CommandPort", k.CommandPort, cfg.Port},
+				{"CommandAPIPath", k.CommandAPIPath, cfg.APIPath},
+				{"CommandCACert", k.CommandCACert, cfg.CACertPath},
+				{"SkipVerify", k.SkipVerify, cfg.SkipTLSVerify},
+				{"HttpClientTimeout", k.HttpClientTimeout, cfg.ClientTimeout},
+				{"Username", k.Username, cfg.Username},
+				{"Password", k.Password, cfg.Password},
+				// WithRealm upper-cases, the same as Server.GetKerberosClientConfig().
+				{"Realm", k.Realm, "EXAMPLE.TEST"},
+				{"KeytabPath", k.KeytabPath, cfg.KerberosKeytab},
+				{"ConfigPath", k.ConfigPath, cfg.KerberosConfig},
+				{"CCachePath", k.CCachePath, cfg.KerberosCCache},
+				{"SPN", k.SPN, cfg.KerberosSPN},
+				{"DisablePAFXFast", k.DisablePAFXFast, disablePAFXFast},
+			}
+			for _, c := range checks {
+				if c.got != c.want {
+					t.Errorf("%s = %#v, want %#v", c.field, c.got, c.want)
+				}
+			}
 
-	// Round trip: what the Kerberos config reports back must describe the
-	// same server and credentials, and must still dispatch as Kerberos.
-	rt := k.GetServerConfig()
-	rtChecks := []struct {
-		field string
-		got   interface{}
-		want  interface{}
-	}{
-		{"Host", rt.Host, cfg.Host},
-		{"Port", rt.Port, cfg.Port},
-		{"APIPath", rt.APIPath, cfg.APIPath},
-		{"CACertPath", rt.CACertPath, cfg.CACertPath},
-		{"SkipTLSVerify", rt.SkipTLSVerify, cfg.SkipTLSVerify},
-		{"ClientTimeout", rt.ClientTimeout, cfg.ClientTimeout},
-		{"Username", rt.Username, cfg.Username},
-		{"Password", rt.Password, cfg.Password},
-		{"KerberosRealm", rt.KerberosRealm, "EXAMPLE.TEST"},
-		{"KerberosKeytab", rt.KerberosKeytab, cfg.KerberosKeytab},
-		{"KerberosConfig", rt.KerberosConfig, cfg.KerberosConfig},
-		{"KerberosCCache", rt.KerberosCCache, cfg.KerberosCCache},
-		{"KerberosSPN", rt.KerberosSPN, cfg.KerberosSPN},
-		{"AuthType", rt.AuthType, "kerberos"},
-		{"GetAuthType()", rt.GetAuthType(), "kerberos"},
-	}
-	for _, c := range rtChecks {
-		if c.got != c.want {
-			t.Errorf("GetServerConfig().%s = %#v, want %#v", c.field, c.got, c.want)
-		}
+			// Round trip: what the Kerberos config reports back must describe
+			// the same server and credentials, and must still dispatch as
+			// Kerberos.
+			rt := k.GetServerConfig()
+			rtChecks := []struct {
+				field string
+				got   interface{}
+				want  interface{}
+			}{
+				{"Host", rt.Host, cfg.Host},
+				{"Port", rt.Port, cfg.Port},
+				{"APIPath", rt.APIPath, cfg.APIPath},
+				{"CACertPath", rt.CACertPath, cfg.CACertPath},
+				{"SkipTLSVerify", rt.SkipTLSVerify, cfg.SkipTLSVerify},
+				{"ClientTimeout", rt.ClientTimeout, cfg.ClientTimeout},
+				{"Username", rt.Username, cfg.Username},
+				{"Password", rt.Password, cfg.Password},
+				{"KerberosRealm", rt.KerberosRealm, "EXAMPLE.TEST"},
+				{"KerberosKeytab", rt.KerberosKeytab, cfg.KerberosKeytab},
+				{"KerberosConfig", rt.KerberosConfig, cfg.KerberosConfig},
+				{"KerberosCCache", rt.KerberosCCache, cfg.KerberosCCache},
+				{"KerberosSPN", rt.KerberosSPN, cfg.KerberosSPN},
+				{"KerberosDisablePAFXFast", rt.KerberosDisablePAFXFast, disablePAFXFast},
+				{"AuthType", rt.AuthType, "kerberos"},
+				{"GetAuthType()", rt.GetAuthType(), "kerberos"},
+			}
+			for _, c := range rtChecks {
+				if c.got != c.want {
+					t.Errorf("GetServerConfig().%s = %#v, want %#v", c.field, c.got, c.want)
+				}
+			}
+		})
 	}
 }
 
@@ -658,6 +972,147 @@ func TestNewKeyfactorClient_Kerberos_CCacheSendsNegotiate(t *testing.T) {
 	}
 	if n := kdcConns.Load(); n != 0 {
 		t.Errorf("expected no KDC connections for a ccache with a valid service ticket, got %d", n)
+	}
+}
+
+// TestNewKeyfactorClient_Kerberos_OneASExchange checks that NewKeyfactorClient
+// logs in to the KDC once (one AS exchange) for password and keytab
+// credentials, and that later requests reuse that login: requests through the
+// client sendRequest uses, and through new clients from
+// AuthClient.GetHttpClient(). The fake KDC issues real tickets, and the fake
+// Command server only lets a request through if its SPNEGO token verifies
+// with the service key.
+//
+// It also checks on the wire that Server.KerberosDisablePAFXFast reaches the
+// gokrb5 client that logs in: gokrb5 adds a PA-REQ-ENC-PA-REP entry to every
+// AS-REQ unless PA-FX-FAST is disabled.
+func TestNewKeyfactorClient_Kerberos_OneASExchange(t *testing.T) {
+	const (
+		spn      = "HTTP/command.test.gokrb5"
+		password = "test-only-password"
+		// followUps is how many requests each of the two follow-up loops sends.
+		followUps = 3
+	)
+	modes := []struct {
+		name      string
+		configure func(t *testing.T, cfg *auth_providers.Server)
+	}{
+		{
+			name: "password",
+			configure: func(t *testing.T, cfg *auth_providers.Server) {
+				cfg.Password = password
+			},
+		},
+		{
+			name: "keytab",
+			configure: func(t *testing.T, cfg *auth_providers.Server) {
+				cfg.KerberosKeytab = writeTestKeytab(t, "alice", password)
+			},
+		},
+	}
+
+	for _, mode := range modes {
+		for _, disablePAFXFast := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/KerberosDisablePAFXFast=%t", mode.name, disablePAFXFast), func(t *testing.T) {
+				isolateKerberosEnv(t)
+				serviceKT := keytab.New()
+				if err := serviceKT.AddEntry(
+					spn, testKrbRealm, "test-only-service-key", time.Now(), 1, etypeID.AES256_CTS_HMAC_SHA1_96,
+				); err != nil {
+					t.Fatalf("failed to add service keytab entry: %v", err)
+				}
+				kdc := startServingKDC(t, password, serviceKT)
+				srv, authed := spnegoCommandServer(t, serviceKT)
+				u, err := url.Parse(srv.URL)
+				if err != nil {
+					t.Fatalf("failed to parse test server URL: %v", err)
+				}
+
+				cfg := &auth_providers.Server{
+					Host:           u.Host,
+					APIPath:        "KeyfactorAPI",
+					SkipTLSVerify:  true,
+					Username:       "alice",
+					KerberosRealm:  strings.ToLower(testKrbRealm),
+					KerberosConfig: writeKrb5Conf(t, testKrbRealm, kdc.addr),
+					// The service keytab only has this SPN. Derived from the
+					// host, the SPN would be HTTP/127.0.0.1.
+					KerberosSPN:             spn,
+					KerberosDisablePAFXFast: disablePAFXFast,
+				}
+				mode.configure(t, cfg)
+
+				ctx := context.Background()
+				client, err := NewKeyfactorClient(cfg, &ctx)
+				if err != nil {
+					t.Fatalf("NewKeyfactorClient failed: %v", err)
+				}
+				if n := kdc.asReqCount(); n != 1 {
+					t.Errorf("NewKeyfactorClient made %d AS exchanges, want 1", n)
+				}
+				if n := authed.Load(); n != 1 {
+					t.Errorf("Command saw %d SPNEGO-authenticated requests from NewKeyfactorClient, want 1 (Status/Endpoints)", n)
+				}
+
+				// The client sendRequest uses wraps the transport that
+				// Authenticate() built and checked, and has no Timeout.
+				kerberosCfg, ok := client.AuthClient.(*auth_providers.CommandAuthConfigKerberos)
+				if !ok {
+					t.Fatalf("expected AuthClient to be *auth_providers.CommandAuthConfigKerberos, got %T", client.AuthClient)
+				}
+				httpClient, err := client.getHttpClient()
+				if err != nil {
+					t.Fatalf("getHttpClient failed: %v", err)
+				}
+				if kerberosCfg.HttpClient == nil || httpClient.Transport != kerberosCfg.HttpClient.Transport {
+					t.Errorf("cached http.Client does not use the transport Authenticate() built")
+				}
+				if httpClient.Timeout != 0 {
+					t.Errorf("cached http.Client.Timeout = %s, want 0 (same as the basic and oauth branches)", httpClient.Timeout)
+				}
+
+				certsURL := srv.URL + "/KeyfactorAPI/Certificates"
+				for i := 0; i < followUps; i++ {
+					code, gErr := getStatusCode(httpClient, certsURL)
+					if gErr != nil || code != http.StatusOK {
+						t.Fatalf("request %d through the cached client: status %d, err %v; want 200", i, code, gErr)
+					}
+				}
+				for i := 0; i < followUps; i++ {
+					c, cErr := client.AuthClient.GetHttpClient()
+					if cErr != nil {
+						t.Fatalf("AuthClient.GetHttpClient() call %d failed: %v", i, cErr)
+					}
+					if c.Transport != httpClient.Transport {
+						t.Errorf("AuthClient.GetHttpClient() call %d returned a client with another transport", i)
+					}
+					code, gErr := getStatusCode(c, certsURL)
+					if gErr != nil || code != http.StatusOK {
+						t.Fatalf("request through AuthClient.GetHttpClient() client %d: status %d, err %v; want 200", i, code, gErr)
+					}
+				}
+
+				if n := kdc.asReqCount(); n != 1 {
+					t.Errorf("AS exchanges after %d more requests = %d, want 1", 2*followUps, n)
+				}
+				// gokrb5 caches the service ticket, so the only TGS exchange is
+				// the one for NewKeyfactorClient's Status/Endpoints request.
+				if n := kdc.tgsReqCount(); n != 1 {
+					t.Errorf("TGS exchanges = %d, want 1", n)
+				}
+				if n := authed.Load(); n != int32(1+2*followUps) {
+					t.Errorf("Command saw %d SPNEGO-authenticated requests, want %d", n, 1+2*followUps)
+				}
+				for i, req := range kdc.recordedASReqs() {
+					if got := req.PAData.Contains(patype.PA_REQ_ENC_PA_REP); got != !disablePAFXFast {
+						t.Errorf(
+							"AS-REQ %d carries PA-REQ-ENC-PA-REP = %t, want %t (KerberosDisablePAFXFast=%t)",
+							i, got, !disablePAFXFast, disablePAFXFast,
+						)
+					}
+				}
+			})
+		}
 	}
 }
 
