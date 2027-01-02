@@ -1,6 +1,6 @@
 module github.com/Keyfactor/keyfactor-go-client
 
-go 1.24.0
+go 1.25.0
 
 require (
 	github.com/Keyfactor/keyfactor-go-client-sdk v1.0.2
@@ -8,4 +8,4 @@ require (
 	go.mozilla.org/pkcs7 v0.9.0
 )
 
-require golang.org/x/crypto v0.45.0 // indirect
+require golang.org/x/crypto v0.52.0 // indirect
